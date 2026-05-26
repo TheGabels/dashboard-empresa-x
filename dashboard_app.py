@@ -1597,11 +1597,15 @@ def generate_data(_version=DATA_VERSION):
 
 
 def ensure_static_glb_file(source: Path) -> bool:
-    """Copia ou hardlink para static/ — symlinks são rejeitados pelo Streamlit."""
-    if not source.exists():
-        return False
+    """Garante GLB em static/ — symlinks são rejeitados pelo Streamlit."""
     STATIC_DIR.mkdir(exist_ok=True)
     dest = STATIC_DIR / source.name
+
+    if dest.exists() and not dest.is_symlink() and dest.stat().st_size > 0:
+        return True
+
+    if not source.exists():
+        return False
 
     if dest.exists() or dest.is_symlink():
         if dest.is_symlink():
@@ -1615,11 +1619,84 @@ def ensure_static_glb_file(source: Path) -> bool:
         os.link(source, dest)
     except OSError:
         shutil.copy2(source, dest)
-    return dest.exists()
+    return dest.exists() and dest.stat().st_size > 0
 
 
 def ensure_all_static_glbs(models: list[dict]) -> list[dict]:
-    return [m for m in models if ensure_static_glb_file(APP_DIR / m["file"])]
+    ready = []
+    for m in models:
+        name = m["file"]
+        static_path = STATIC_DIR / name
+        root_path = APP_DIR / name
+        src = root_path if root_path.exists() else static_path
+        if ensure_static_glb_file(src):
+            ready.append(m)
+    return ready
+
+
+def _js_app_window_block() -> str:
+    """Resolve o documento da app Streamlit a partir de um component iframe (Cloud-safe)."""
+    return """
+          const win = (function () {
+            function hasApp(w) {
+              try {
+                return !!(w && w.document && w.document.querySelector('[data-testid="stApp"]'));
+              } catch (e) {
+                return false;
+              }
+            }
+            try {
+              if (hasApp(window.parent)) return window.parent;
+            } catch (e) { /* cross-origin */ }
+            if (hasApp(window)) return window;
+            try {
+              return window.parent;
+            } catch (e) {
+              return window;
+            }
+          })();
+          const doc = win.document;
+          if (!doc || !doc.body) return;
+"""
+
+
+def _js_static_url_helpers() -> str:
+    return """
+          function __staticUrlCandidates(file) {
+            const out = [];
+            const roots = [];
+            try { roots.push(window.parent); } catch (e) { /* ignore */ }
+            roots.push(window);
+            roots.forEach(function (root) {
+              try {
+                const origin = root.location.origin;
+                const path = root.location.pathname || "";
+                const base = path.replace(/\\/[^/]*$/, "").replace(/\\/+$/, "");
+                ["/app/static/", base + "/app/static/"].forEach(function (prefix) {
+                  out.push(origin + prefix + file);
+                });
+              } catch (e) { /* ignore */ }
+            });
+            return out.filter(function (v, i, a) { return v && a.indexOf(v) === i; });
+          }
+          async function __resolveStaticUrl(file) {
+            const candidates = __staticUrlCandidates(file);
+            for (const url of candidates) {
+              try {
+                const head = await fetch(url, { method: "HEAD" });
+                if (head.ok) {
+                  const ct = (head.headers.get("content-type") || "").toLowerCase();
+                  if (!ct.includes("text/html")) return url;
+                }
+              } catch (e) { /* try GET */ }
+              try {
+                const probe = await fetch(url, { method: "GET", headers: { Range: "bytes=0-31" } });
+                if (probe.ok) return url;
+              } catch (e) { /* next */ }
+            }
+            return candidates[0] || null;
+          }
+"""
 
 
 def render_revenue_globe(rev_rows: list[dict], height: int = 400) -> None:
@@ -2246,35 +2323,9 @@ def render_glb_carousel(
             const counterEl = document.getElementById("glb-counter");
             const btnPrev = document.getElementById("glb-prev");
             const btnNext = document.getElementById("glb-next");
-            const parent = window.parent;
-            const origin = parent.location.origin;
-            const basePath = (parent.location.pathname || "").replace(/\\/[^/]*$/, "");
-
-            function staticUrl(file) {{
-              const paths = [
-                origin + basePath + "/app/static/" + file,
-                origin + "/app/static/" + file,
-              ];
-              return paths[0];
-            }}
-
-            async function resolveUrl(file) {{
-              const candidates = [
-                origin + basePath + "/app/static/" + file,
-                origin + "/app/static/" + file,
-              ];
-              for (const url of candidates) {{
-                try {{
-                  const res = await fetch(url, {{ method: "HEAD" }});
-                  if (!res.ok) continue;
-                  const ct = (res.headers.get("content-type") || "").toLowerCase();
-                  const len = parseInt(res.headers.get("content-length") || "0", 10);
-                  if (ct.includes("text/html") || (len > 0 && len < 10000)) continue;
-                  return url;
-                }} catch (e) {{ /* next */ }}
-              }}
-              return null;
-            }}
+"""
+        + _js_static_url_helpers()
+        + """
 
             function updateChrome() {{
               const m = MODELS[idx];
@@ -2292,7 +2343,7 @@ def render_glb_carousel(
               updateChrome();
               loadEl.style.display = "flex";
               loadText.textContent = "A carregar " + MODELS[idx].file + "…";
-              const url = await resolveUrl(MODELS[idx].file);
+              const url = await __resolveStaticUrl(MODELS[idx].file);
               if (!url) {{
                 loadText.innerHTML = "Erro: <code>static/" + MODELS[idx].file + "</code> não encontrado.";
                 return;
@@ -2547,17 +2598,9 @@ def render_notification_panel(feed: list[dict], total: int) -> None:
         """
         <script>
         (function () {
-          const win = (function () {
-            try {
-              let w = window;
-              while (w.parent && w.parent !== w) w = w.parent;
-              return w;
-            } catch (e) {
-              return window.parent;
-            }
-          })();
-          const doc = win.document;
-          if (!doc) return;
+"""
+        + _js_app_window_block()
+        + """
           win.__empresaXNotifFeed = """
         + feed_json
         + """;
@@ -4649,17 +4692,9 @@ def inject_collaboration_intel_script() -> None:
         """
         <script>
         (function () {
-          const win = (function () {
-            try {
-              let w = window;
-              while (w.parent && w.parent !== w) w = w.parent;
-              return w;
-            } catch (e) {
-              return window.parent;
-            }
-          })();
-          const doc = win.document;
-          if (!doc) return;
+"""
+        + _js_app_window_block()
+        + """
 
           if (!doc.getElementById("collab-fouc-guard")) {
             const guard = doc.createElement("style");
@@ -5182,17 +5217,10 @@ def render_fin_dock(D: dict, nav_idx: int) -> None:
         """
         <script>
         (function () {
-          const win = (function () {
-            try {
-              let w = window;
-              while (w.parent && w.parent !== w) w = w.parent;
-              return w;
-            } catch (e) {
-              return window.parent;
-            }
-          })();
-          const doc = win.document;
-          if (!doc) return;
+"""
+        + _js_app_window_block()
+        + _js_static_url_helpers()
+        + """
 
           const METAL_FX_VER = 6;
           if (win.__finMetalFxVer !== METAL_FX_VER) {
@@ -5202,13 +5230,7 @@ def render_fin_dock(D: dict, nav_idx: int) -> None:
             win.__finMetalFxVer = METAL_FX_VER;
           }
           function finStaticUrl(file) {
-            const origin = win.location.origin;
-            const path = win.location.pathname || "";
-            const basePath = path.replace(/\\/[^/]*$/, "").replace(/\\/+$/, "");
-            return [
-              origin + basePath + "/app/static/" + file,
-              origin + "/app/static/" + file,
-            ];
+            return __staticUrlCandidates(file);
           }
           function injectMetalInline() {
             if (doc.getElementById("fin-metal-fx-engine") || win.FinMetalFx) return;
@@ -5661,9 +5683,10 @@ def render_interactive_curtain() -> None:
         <script>
         (function () {
           const FLAG = "__empresaXCurtainV1";
-          const win = window.parent;
-          const doc = win.document;
-          if (!doc || doc[FLAG]) return;
+"""
+        + _js_app_window_block()
+        + """
+          if (doc[FLAG]) return;
           doc[FLAG] = true;
 
           const wrap = doc.createElement("div");
@@ -6135,9 +6158,10 @@ def render_upperquad_transitions() -> None:
         <script>
         (function () {
           const FLAG = "__empresaXUqTransitions";
-          const win = window.parent;
-          const doc = win.document;
-          if (!doc || doc[FLAG]) return;
+"""
+        + _js_app_window_block()
+        + """
+          if (doc[FLAG]) return;
           doc[FLAG] = true;
 
           const SELECTORS = [
@@ -6803,7 +6827,18 @@ def render_inkwell_hub(active_idx: int, height: int = 580):
           </div>
         </div>
         <script>
+          {_js_static_url_helpers().strip()}
           (function () {{
+            function __hubAppWin() {{
+              function hasApp(w) {{
+                try {{
+                  return !!(w && w.document && w.document.querySelector('[data-testid="stApp"]'));
+                }} catch (e) {{ return false; }}
+              }}
+              try {{ if (hasApp(window.parent)) return window.parent; }} catch (e) {{}}
+              if (hasApp(window)) return window;
+              try {{ return window.parent; }} catch (e) {{ return window; }}
+            }}
             const MODELS = {models_json};
             let glbIdx = 0;
             const mv = document.getElementById("hub-mv");
@@ -6812,9 +6847,7 @@ def render_inkwell_hub(active_idx: int, height: int = 580):
             const counterEl = document.getElementById("hub-counter");
             const btnPrev = document.getElementById("hub-prev");
             const btnNext = document.getElementById("hub-next");
-            const topWin = window.top;
-            const origin = topWin.location.origin;
-            const basePath = (topWin.location.pathname || "").replace(/\\/[^/]*$/, "");
+            const topWin = __hubAppWin();
 
             function signalGlbReady() {{
               topWin.__empresaXHubGlbReady = true;
@@ -7007,24 +7040,6 @@ def render_inkwell_hub(active_idx: int, height: int = 580):
               tick();
             }})();
 
-            async function resolveUrl(file) {{
-              const candidates = [
-                origin + basePath + "/app/static/" + file,
-                origin + "/app/static/" + file,
-              ];
-              for (const url of candidates) {{
-                try {{
-                  const res = await fetch(url, {{ method: "HEAD" }});
-                  if (!res.ok) continue;
-                  const ct = (res.headers.get("content-type") || "").toLowerCase();
-                  const len = parseInt(res.headers.get("content-length") || "0", 10);
-                  if (ct.includes("text/html") || (len > 0 && len < 10000)) continue;
-                  return url;
-                }} catch (e) {{ /* next */ }}
-              }}
-              return null;
-            }}
-
             function updateGlbChrome() {{
               if (!MODELS.length) {{
                 counterEl.textContent = "—";
@@ -7044,7 +7059,7 @@ def render_inkwell_hub(active_idx: int, height: int = 580):
               updateGlbChrome();
               loadEl.style.display = "flex";
               loadText.textContent = "A carregar " + MODELS[glbIdx].file + "…";
-              const url = await resolveUrl(MODELS[glbIdx].file);
+              const url = await __resolveStaticUrl(MODELS[glbIdx].file);
               if (!url) {{
                 loadText.textContent = "Erro: static/" + MODELS[glbIdx].file;
                 return;
