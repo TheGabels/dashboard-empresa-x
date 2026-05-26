@@ -1,0 +1,26 @@
+.venv/
+dashboards_env/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Backups e variantes locais
+dashboard_antes.py
+dashboard_colorido.py
+dashboard_divisao.py
+_liso_test.html
+figma_mockup_empresa_x.html
+
+# Assets duplicados na raiz (servidos via static/)
+/azuis.glb
+/laranjas.glb
+
+# Documentação e capturas locais
+*.png
+*.pdf
+*.webp
+*.jpg
+notas.txt
+infomap_diagnostico*
+matriz_risco_e_budget.html
+BPMN_Gestao_Informacao.drawio
