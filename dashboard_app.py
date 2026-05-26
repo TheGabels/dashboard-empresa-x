@@ -23,7 +23,13 @@ warnings.filterwarnings("ignore")
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
-# Catálogo de modelos 3D (ficheiro na raiz do projecto → servido em /app/static/)
+# Fallback CDN para GLBs no Streamlit Cloud (/app/static/ pode falhar com ficheiros grandes)
+GLB_CDN_BASE = os.environ.get(
+    "GLB_CDN_BASE",
+    "https://raw.githubusercontent.com/TheGabels/dashboard-empresa-x/main/static",
+)
+
+# Catálogo de modelos 3D (ficheiros em static/ → servidos em /app/static/)
 GLB_MODELS = [
     {"file": "azuis.glb", "label": "Luvas azuis", "accent": "#63b3ed"},
     {"file": "laranjas.glb", "label": "Luvas laranja", "accent": "#ed8936"},
@@ -1660,42 +1666,84 @@ def _js_app_window_block() -> str:
 """
 
 
-def _js_static_url_helpers() -> str:
-    return """
-          function __staticUrlCandidates(file) {
+def _js_static_url_helpers(glb_cdn_base: str = GLB_CDN_BASE) -> str:
+    cdn = json.dumps((glb_cdn_base or "").rstrip("/"))
+    return f"""
+          const __GLB_CDN_BASE = {cdn};
+          function __staticUrlCandidates(file) {{
             const out = [];
             const roots = [];
-            try { roots.push(window.parent); } catch (e) { /* ignore */ }
+            try {{ roots.push(window.parent); }} catch (e) {{ /* ignore */ }}
             roots.push(window);
-            roots.forEach(function (root) {
-              try {
+            roots.forEach(function (root) {{
+              try {{
                 const origin = root.location.origin;
                 const path = root.location.pathname || "";
                 const base = path.replace(/\\/[^/]*$/, "").replace(/\\/+$/, "");
-                ["/app/static/", base + "/app/static/"].forEach(function (prefix) {
+                ["/app/static/", base + "/app/static/"].forEach(function (prefix) {{
                   out.push(origin + prefix + file);
-                });
-              } catch (e) { /* ignore */ }
-            });
-            return out.filter(function (v, i, a) { return v && a.indexOf(v) === i; });
-          }
-          async function __resolveStaticUrl(file) {
+                }});
+              }} catch (e) {{ /* ignore */ }}
+            }});
+            if (__GLB_CDN_BASE) out.push(__GLB_CDN_BASE + "/" + file);
+            return out.filter(function (v, i, a) {{ return v && a.indexOf(v) === i; }});
+          }}
+          function __isGlbBuffer(buf) {{
+            if (!buf || buf.byteLength < 12) return false;
+            try {{
+              return new TextDecoder().decode(new Uint8Array(buf, 0, 4)) === "glTF";
+            }} catch (e) {{
+              return false;
+            }}
+          }}
+          async function __ensureModelViewerReady() {{
+            if (customElements.get("model-viewer")) return;
+            await Promise.race([
+              customElements.whenDefined("model-viewer"),
+              new Promise(function (resolve) {{ setTimeout(resolve, 12000); }}),
+            ]);
+          }}
+          async function __loadGlbIntoModelViewer(mv, file) {{
+            await __ensureModelViewerReady();
             const candidates = __staticUrlCandidates(file);
-            for (const url of candidates) {
-              try {
-                const head = await fetch(url, { method: "HEAD" });
-                if (head.ok) {
+            for (const url of candidates) {{
+              try {{
+                const res = await fetch(url);
+                if (!res.ok) continue;
+                const ct = (res.headers.get("content-type") || "").toLowerCase();
+                if (ct.includes("text/html")) continue;
+                const buf = await res.arrayBuffer();
+                if (!__isGlbBuffer(buf)) continue;
+                if (mv.__glbBlobUrl) URL.revokeObjectURL(mv.__glbBlobUrl);
+                const blobUrl = URL.createObjectURL(new Blob([buf], {{ type: "model/gltf-binary" }}));
+                mv.__glbBlobUrl = blobUrl;
+                mv.src = blobUrl;
+                return true;
+              }} catch (e) {{ /* next */ }}
+            }}
+            return false;
+          }}
+          async function __resolveStaticUrl(file) {{
+            const candidates = __staticUrlCandidates(file);
+            for (const url of candidates) {{
+              try {{
+                const head = await fetch(url, {{ method: "HEAD" }});
+                if (head.ok) {{
                   const ct = (head.headers.get("content-type") || "").toLowerCase();
                   if (!ct.includes("text/html")) return url;
-                }
-              } catch (e) { /* try GET */ }
-              try {
-                const probe = await fetch(url, { method: "GET", headers: { Range: "bytes=0-31" } });
-                if (probe.ok) return url;
-              } catch (e) { /* next */ }
-            }
-            return candidates[0] || null;
-          }
+                }}
+              }} catch (e) {{ /* try GET */ }}
+              try {{
+                const probe = await fetch(url, {{ method: "GET", headers: {{ Range: "bytes=0-31" }} }});
+                if (!probe.ok) continue;
+                const ct = (probe.headers.get("content-type") || "").toLowerCase();
+                if (ct.includes("text/html")) continue;
+                const buf = await probe.arrayBuffer();
+                if (buf.byteLength >= 4) return url;
+              }} catch (e) {{ /* next */ }}
+            }}
+            return null;
+          }}
 """
 
 
@@ -2343,12 +2391,10 @@ def render_glb_carousel(
               updateChrome();
               loadEl.style.display = "flex";
               loadText.textContent = "A carregar " + MODELS[idx].file + "…";
-              const url = await __resolveStaticUrl(MODELS[idx].file);
-              if (!url) {{
+              const ok = await __loadGlbIntoModelViewer(mv, MODELS[idx].file);
+              if (!ok) {{
                 loadText.innerHTML = "Erro: <code>static/" + MODELS[idx].file + "</code> não encontrado.";
-                return;
               }}
-              mv.src = url;
             }}
 
             mv.addEventListener("load", () => {{ loadEl.style.display = "none"; }});
@@ -7059,12 +7105,10 @@ def render_inkwell_hub(active_idx: int, height: int = 580):
               updateGlbChrome();
               loadEl.style.display = "flex";
               loadText.textContent = "A carregar " + MODELS[glbIdx].file + "…";
-              const url = await __resolveStaticUrl(MODELS[glbIdx].file);
-              if (!url) {{
+              const ok = await __loadGlbIntoModelViewer(mv, MODELS[glbIdx].file);
+              if (!ok) {{
                 loadText.textContent = "Erro: static/" + MODELS[glbIdx].file;
-                return;
               }}
-              mv.src = url;
             }}
 
             if (MODELS.length) {{
